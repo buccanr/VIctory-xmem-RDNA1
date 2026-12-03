@@ -287,15 +287,16 @@ pub(super) fn pipeline(
         let Some(pso) = load(&file) else {
             continue;
         };
-        std::fs::create_dir_all(path.parent().unwrap())
-            .and_then(|_| {
-                std::fs::hard_link(&old, &path)
-                    .or_else(|_| save(&path, name, &file[64..], !LIVE.get()))
-            })
-            .map_err(|e| {
-                tracing::error!(%e, file = %path.display(), "native pipeline not saved");
-                windows::core::Error::empty()
-            })?;
+        // The pipeline is good whether or not its file is written: another
+        // thread making the same one at once (the mesh expansion's compute
+        // pass is shared by every pipeline of its mesh shader) holds the
+        // file, and Wine refuses the second writer ("access denied").
+        if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| {
+            std::fs::hard_link(&old, &path).or_else(|_| save(&path, name, &file[64..], !LIVE.get()))
+        }) && !path.exists()
+        {
+            tracing::warn!(%e, file = %path.display(), "native pipeline not saved (used all the same)");
+        }
         super::library::LOADED.fetch_add(1, Ordering::Relaxed);
         return Ok(pso);
     }
@@ -316,10 +317,12 @@ pub(super) fn pipeline(
         super::library::MADE.fetch_add(1, Ordering::Relaxed);
         return Ok(pso);
     }
-    save(&path, name, data, true).map_err(|err| {
-        tracing::error!(%err, file = %path.display(), "native pipeline not saved");
-        windows::core::Error::empty()
-    })?;
+    // As above: a file another thread is writing does not lose the pipeline.
+    if let Err(err) = save(&path, name, data, true)
+        && !path.exists()
+    {
+        tracing::warn!(%err, file = %path.display(), "native pipeline not saved (used all the same)");
+    }
     super::library::MADE.fetch_add(1, Ordering::Relaxed);
     Ok(pso)
 }
