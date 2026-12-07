@@ -486,6 +486,21 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
     lower_mode(parts, counted, false, false, false, false, false, false, None)
 }
 
+thread_local! {
+    /// Set by [`expand_mesh`] for the lowering it runs: the record layout
+    /// of the mesh expansion ([`super::mesh_expand`]).
+    static EXPANSION: std::cell::Cell<Option<super::mesh_expand::Layout>> = const { std::cell::Cell::new(None) };
+}
+
+/// A mesh program as compute writing its outputs to the expansion buffer
+/// ([`super::mesh_expand`]).
+pub(super) fn expand_mesh(parts: &Parts, layout: super::mesh_expand::Layout) -> Result<Lowered, ShaderError> {
+    EXPANSION.set(Some(layout));
+    let lowered = lower_mode(parts, false, false, false, false, false, false, false, None);
+    EXPANSION.set(None);
+    lowered
+}
+
 fn lower_mode(
     parts: &Parts,
     counted: bool,
@@ -567,6 +582,7 @@ fn lower_mode_with(
         lower.ray_probe = ray_probe;
         lower.loop_probe = loop_probe;
         lower.fault_tag = fault_tag;
+        lower.expansion = EXPANSION.get();
         lower.sick = sick && lower.s.pixel;
         if early_depth && !(lower.s.pixel && QUAD_MASK.get()) {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
@@ -893,6 +909,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh expansion: the record layout and this group's record.
+    expansion: Option<super::mesh_expand::Layout>,
+    expansion_base: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
@@ -2328,8 +2347,8 @@ pub fn host_settings() -> [u32; 6] {
 /// GPL-3.0-or-later; RADV on RDNA1 has no VK_KHR_fragment_shader_barycentric, and
 /// vkd3d-proton refuses every pipeline whose pixel shader uses `SV_Barycentrics`
 /// or `attributeAtVertex`): a pixel shader reads them from [`BARY_NAME`]
-/// inputs in rows [`BARY_ROW`] and the one after, which `barygs.rs`'s
-/// geometry shader writes. Part of the
+/// inputs in rows [`BARY_ROW`] and the one after, which the mesh expansion's
+/// vertex shader or `barygs.rs`'s geometry shader writes. Part of the
 /// translation: the shader cache keys on it ([`host_settings`]).
 static PASSED_BARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -3146,6 +3165,8 @@ impl<'a> Lower<'a> {
             partial_active: None,
             wave_base: None,
             flat: None,
+            expansion: None,
+            expansion_base: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -4015,6 +4036,11 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // The expansion is a compute program: no mesh outputs.
+        if self.expansion.is_some() {
+            self.s.mesh = None;
+            self.s.outputs.clear();
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -8055,6 +8081,10 @@ impl<'a> Lower<'a> {
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
+        if let Some(layout) = self.expansion {
+            self.expansion_prologue(layout, threads);
+            return Ok(());
+        }
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
@@ -8119,6 +8149,39 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh expansion: this group's record, with every primitive culled and
+    /// every vertex unwritten until a lane exports it.
+    fn expansion_prologue(&mut self, layout: super::mesh_expand::Layout, threads: u32) {
+        use super::mesh_expand::{CULLED, write};
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+        let base = layout.group_base(&mut self.s, group);
+        self.expansion_base = Some(base);
+        let lane = self.mesh_thread();
+        for (is_vertex, count) in [(false, layout.primitives), (true, layout.vertices)] {
+            let culled = self.s.m.i32(CULLED);
+            for start in (0..count).step_by(threads as usize) {
+                let first = self.s.m.i32(start);
+                let index = self.s.m.bin(self.cur, Bin::Add, lane, first);
+                let guard = (start + threads > count).then(|| {
+                    let count = self.s.m.i32(count);
+                    self.s.m.cmp(self.cur, pred::IULT, index, count)
+                });
+                let guarded = self.begin_guarded(guard);
+                let address = if is_vertex {
+                    layout.vertex_at(&mut self.s, self.cur, base, index)
+                } else {
+                    layout.primitive_at(&mut self.s, self.cur, base, index)
+                };
+                if is_vertex {
+                    layout.clear_vertex(&mut self.s, self.cur, address);
+                } else {
+                    write(&mut self.s, self.cur, address, culled);
+                }
+                self.end_guarded(guarded, &[]);
+            }
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -19914,6 +19977,35 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let expanded = if let Some(layout) = self.expansion {
+            if primitive {
+                return Err("primitive attributes in mesh expansion");
+            }
+            let index = self.mesh_thread();
+            let vertex = layout.vertex_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index);
+            if e.target == Target::Position(0) && !stores.is_empty() {
+                if stores.len() != 4 {
+                    return Err("a partial position export in mesh expansion");
+                }
+                let written = self.s.m.i32(1);
+                super::mesh_expand::write(&mut self.s, self.cur, vertex, written);
+            }
+            if e.target == Target::Position(1) && layout.clip_columns != 0 {
+                if stores.len() != usize::from(layout.clip_columns) {
+                    return Err("a partial clip distance export in mesh expansion");
+                }
+                // Position and clip exports can be on different paths: a
+                // vertex is readable once both flags are written.
+                let four = self.s.m.i32(4);
+                let marker = self.s.m.bin(self.cur, Bin::Add, vertex, four);
+                let written = self.s.m.i32(1);
+                super::mesh_expand::write(&mut self.s, self.cur, marker, written);
+            }
+            Some((layout, vertex))
+        } else {
+            None
+        };
+        let mut expanded_stores: Vec<(u32, V)> = Vec::new();
         let sick = if self.sick && matches!(e.target, Target::Color(0)) {
             let inst = &self.x.p.blocks[b].insts[i];
             let c = self.cur;
@@ -19997,6 +20089,10 @@ impl<'a> Lower<'a> {
             let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if let Some((layout, _)) = expanded {
+                expanded_stores.push((layout.component(el, col), x));
+                continue;
+            }
             let (kind, comp) = (el.kind, el.comp);
             let target = !mesh && pixel && kind == 16 && comp == 9;
             let (suffix, x) = match comp {
@@ -20046,6 +20142,29 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        if let Some((_, vertex)) = expanded
+            && !expanded_stores.is_empty()
+        {
+            // Consecutive dwords in one store of up to four.
+            expanded_stores.sort_unstable_by_key(|&(offset, _)| offset);
+            let mut i = 0;
+            while i < expanded_stores.len() {
+                let base = expanded_stores[i].0;
+                let mut words = [expanded_stores[i].1; 4];
+                let mut count = 1usize;
+                while count < 4
+                    && i + count < expanded_stores.len()
+                    && expanded_stores[i + count].0 == base + (count as u32) * 4
+                {
+                    words[count] = expanded_stores[i + count].1;
+                    count += 1;
+                }
+                let offset = self.s.m.i32(base);
+                let at = self.s.m.bin(self.cur, Bin::Add, vertex, offset);
+                super::mesh_expand::write_words(&mut self.s, self.cur, at, &words[..count]);
+                i += count;
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -20129,6 +20248,14 @@ impl<'a> Lower<'a> {
             }
             (culled, indices)
         };
+        if let Some(layout) = self.expansion {
+            let addr = layout.primitive_at(&mut self.s, c, self.expansion_base.unwrap(), flat);
+            let invalid = self.s.m.i32(super::mesh_expand::CULLED);
+            let packed = self.s.m.select(c, culled, invalid, x);
+            super::mesh_expand::write(&mut self.s, c, addr, packed);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));

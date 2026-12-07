@@ -1589,6 +1589,9 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many places of records of this recording are taken in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    /// The expansion buffers' states as the list's draws left them
+    /// ([`HostList::mesh_left`]).
+    mesh_left: Mutex<Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -4745,6 +4748,7 @@ impl Host {
                 card_budget_initialized: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
+                mesh_left: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -5953,6 +5957,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.mesh_common();
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
@@ -7362,6 +7367,33 @@ impl HostList {
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
+    /// Notes the states the mesh expansion buffers are left in; the list
+    /// closes with them common, where the next list expects them (they
+    /// were left readable, and the list after assumed the common state).
+    pub(crate) fn mesh_left(&self, left: [(ID3D12Resource, D3D12_RESOURCE_STATES); 2]) {
+        let mut all = self.mesh_left.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, state) in left {
+            match all.iter_mut().find(|(b, _)| b.as_raw() == buffer.as_raw()) {
+                Some(entry) => entry.1 = state,
+                None => all.push((buffer, state)),
+            }
+        }
+    }
+
+    fn mesh_common(&self) {
+        let left = std::mem::take(&mut *self.mesh_left.lock().unwrap_or_else(|e| e.into_inner()));
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = left
+            .iter()
+            .filter(|(_, state)| *state != D3D12_RESOURCE_STATE_COMMON)
+            .map(|(b, state)| transition(b, *state, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers this recording left in
+            // the states noted.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCH_SLOTS) as usize;
@@ -9098,6 +9130,17 @@ impl Meter {
                     "no group"
                 }
             );
+            {
+                let [direct, indirect, groups, too_big] =
+                    crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
+                if direct + indirect + too_big > 0.0 {
+                    tracing::info!(
+                        "expanded mesh draws per frame (no host mesh shaders): {direct:.0} direct, {indirect:.0} indirect, \
+                         {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB)"
+                    );
+                }
+                crate::mesh_expansion::indirect_line(frames);
+            }
             crate::descriptor::sync_line(frames);
             write_pages::line(frames);
             late_line(frames);

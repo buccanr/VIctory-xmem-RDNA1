@@ -204,6 +204,13 @@ VICTORY_PASSED_BARY=
 # label: Flat per-corner reads (RDNA 1)
 VICTORY_BARY_FLAT=
 
+# Cards without mesh shaders (RDNA 1, RX 5000): draw mesh pipelines through a
+# compute pass and a plain draw instead of dropping them. Pair with
+# VICTORY_PASSED_BARY=1.
+# choices: 1
+# label: Mesh expansion (RDNA 1)
+VICTORY_MESH_EXPANSION=
+
 # House window glass: stop the stripes that blink every other frame.
 # label: Fix window glass stripes
 VICTORY_GLASS_DITHER_OFF=
