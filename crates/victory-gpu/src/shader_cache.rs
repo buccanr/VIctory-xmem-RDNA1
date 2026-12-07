@@ -173,6 +173,7 @@ fn build() -> [u8; 32] {
             "VICTORY_VIEW_IDENTITY",
             "VICTORY_QUAD_GUARD",
             "VICTORY_EARLY_DEPTH",
+            "VICTORY_BARY_FLAT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

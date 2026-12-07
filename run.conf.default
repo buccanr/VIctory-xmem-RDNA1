@@ -192,6 +192,18 @@ VICTORY_AMBIENT_ALPHA=1
 # label: Pixel noise guard
 VICTORY_QUAD_GUARD=
 
+# Cards without pixel shader barycentrics (RDNA 1, RX 5000): a geometry stage
+# passes them instead of the pipeline being refused. Changes the shader cache.
+# choices: 1
+# label: Pass barycentrics (RDNA 1)
+VICTORY_PASSED_BARY=
+
+# With passed barycentrics: per-corner input reads get the provoking corner's
+# value instead of the pipeline being refused.
+# choices: 1
+# label: Flat per-corner reads (RDNA 1)
+VICTORY_BARY_FLAT=
+
 # House window glass: stop the stripes that blink every other frame.
 # label: Fix window glass stripes
 VICTORY_GLASS_DITHER_OFF=

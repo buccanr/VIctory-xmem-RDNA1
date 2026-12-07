@@ -95,6 +95,7 @@ mod intersect_tests;
 pub mod by_hash;
 mod counted;
 mod lower;
+mod barygs;
 mod node_probe;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -135,12 +136,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::{
     DEAD_MARK, DEAD_MARKS, hdr_clamp_on, host_bvh, host_settings, lds_bounds_on, quad_guard_on,
-    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    set_host_bvh, set_host_max_wave, set_host_rdna, set_passed_barycentrics, set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
     node_probe, node_probe_matches, node_probe_writer,
 };
+pub use barygs::{barycentric_gs, reads_passed_barycentrics};
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{

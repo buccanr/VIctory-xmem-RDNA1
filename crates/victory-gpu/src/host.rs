@@ -1084,6 +1084,23 @@ fn create() -> windows::core::Result<Host> {
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );
         }
+        // Barycentrics for pixel shaders (`SV_Barycentrics`; vkd3d-proton reports
+        // VK_KHR_fragment_shader_barycentric here, which RADV on RDNA1 lacks,
+        // and refuses every pipeline whose pixel shader reads them).
+        // `VICTORY_PASSED_BARY=1`: pixel shaders read them from what the
+        // vertex stage passes instead (`victory_shader::emit::barycentric_gs`).
+        {
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let supported = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            let passed = std::env::var_os("VICTORY_PASSED_BARY").is_some_and(|v| v == "1");
+            if passed || !supported {
+                tracing::info!(supported, passed, "host barycentrics (VICTORY_PASSED_BARY=1: passed by the vertex stage)");
+            }
+            victory_shader::emit::set_passed_barycentrics(passed);
+        }
         // The console's ray-tracing node test by the card's own instruction,
         // over title memory where the title has it: with the structures in
         // place, on a card and a driver that have it (`VICTORY_BVH_HARDWARE=0`:
