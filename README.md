@@ -22,6 +22,21 @@ Special thanks to [Tommie Hansen](https://github.com/tommiehansen) for consolida
 
 </div>
 
+> [!NOTE]
+> **This is the `rdna1` branch of [buccanr/VIctory-xmem-RDNA1](https://github.com/buccanr/VIctory-xmem-RDNA1), not
+> upstream.** It adds RDNA 1 support (RX 5500, 5600, 5700), which upstream does not have: mesh draws run as a compute
+> pass plus a plain draw (RDNA 1 has no mesh shaders), pixel shaders get their barycentrics from a geometry stage (the
+> driver gives none on RDNA 1), and a pass that hangs these cards can be skipped in normal builds. On an RX 5700 the
+> prologue plays at about 10 FPS. Install from this fork and branch:
+>
+> ```sh
+> curl -fsSL https://raw.githubusercontent.com/buccanr/VIctory-xmem-RDNA1/rdna1/install.sh | XMEM_REPO_URL=https://github.com/buccanr/VIctory-xmem-RDNA1.git XMEM_BRANCH=rdna1 bash
+> ```
+>
+> then add the RDNA 1 lines to `run.conf` and start with Xmemlauncher's Play button or `./run.sh play`. The lines,
+> what to expect, and an optional driver with DirectMesh's barycentrics are in **[RDNA1.md](RDNA1.md)**. Report RDNA 1
+> problems [on the fork](https://github.com/buccanr/VIctory-xmem-RDNA1/issues), not upstream.
+
 ## Quick install
 
 Open a terminal in the folder you want VIctory xmem in (for example `~/Games`) and run:

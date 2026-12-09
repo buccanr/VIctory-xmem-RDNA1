@@ -12,16 +12,28 @@ can try them without merging anything yourself.
 | Passed barycentrics | RDNA 1's driver gives pixel shaders no barycentrics; a geometry stage passes them instead of the pipeline being refused | PR 3 |
 | Mesh expansion | RDNA 1 has no mesh shaders; each mesh draw runs as a compute pass plus a plain draw instead of being dropped (most of the scene) | PR 4 |
 
+Only on this branch: `VICTORY_VK_DRIVER` in `run.conf` (pick another RADV build) and
+`tools/directmesh-mesa.sh` (an optional driver, see [below](#barycentrics-from-the-driver-instead-directmesh)).
+
 ## Install
 
-Same as upstream (see the README: `setup.sh`, `build.sh`, the launcher), from this
-branch:
+Same as upstream (see the README), from this fork and branch. The one-line installer
+(clone + Xmemlauncher):
 
 ```sh
-git clone -b rdna1 https://github.com/buccanr/VIctory-xmem-RDNA1.git
+curl -fsSL https://raw.githubusercontent.com/buccanr/VIctory-xmem-RDNA1/rdna1/install.sh | XMEM_REPO_URL=https://github.com/buccanr/VIctory-xmem-RDNA1.git XMEM_BRANCH=rdna1 bash
 ```
 
-Then add these lines to `run.conf` (all four RDNA 1 switches are off by default):
+Or by hand:
+
+```sh
+git clone -b rdna1 https://github.com/buccanr/VIctory-xmem-RDNA1.git VIctory-xmem
+cd VIctory-xmem
+./install-launcher.sh          # or, without the launcher: ./setup.sh, then ./build.sh
+```
+
+Then add these lines to `run.conf` (all four RDNA 1 switches are off by default),
+before the first start:
 
 ```sh
 CONSOLE=series-s
@@ -38,17 +50,27 @@ VICTORY_SKIP_PIPELINES=24abbd85477b8da6,f22a76fcb967ee59
 - `VICTORY_SKIP_PIPELINES`: `24abbd85477b8da6` is a screen-tile pass that hangs an
   RX 5700 when the intro switches to gameplay; `f22a76fcb967ee59` is a
   global-illumination probe pass that draws dark slabs over the Series S scene.
-- The first start translates every shader again (the switches change the shader
-  cache key): expect several minutes before the game shows.
+
+Play with Xmemlauncher's Play button, or in a terminal from the checkout:
+
+```sh
+./run.sh play
+```
+
+The first start translates every shader again (the switches change the shader
+cache key): expect several minutes with no window before the game shows
+(`tail -f local/run/last.log` shows the progress).
 
 ## What to expect
 
-Measured on an RX 5700 (8 GB) with these changes on an earlier upstream base
-(2026-12-07); this branch's own figures follow once tested:
+Measured on an RX 5700 (8 GB) with a Ryzen 7 3700X, this branch, 2026-12-09:
 
-- Intro, prologue and the big open-world flashback all play, with no GPU reset.
-- Interiors 6-15 FPS, open world about 5 FPS: the card is busy (~99%) and video
-  memory is near full (~90%).
+- Intro and prologue play with no GPU reset and no error in the log; on an earlier
+  base (2026-12-07) the big open-world flashback played too.
+- Prison interiors 7-24 FPS, about 10 FPS in a typical scene (GPU busy ~100%, video
+  memory ~90% used); the crowded hall about 9.5 FPS. Open world about 5 FPS
+  (2026-12-07).
+- Faces, characters, glass and lighting draw correctly.
 - Known glitches: textures arriving late (black or blurry for a moment), a few
   rainbow-noise textures, white specks on character edges.
 - Reboot after any GPU reset before playing again: a reset card has crashed the
@@ -58,11 +80,42 @@ Measured on an RX 5700 (8 GB) with these changes on an earlier upstream base
 
 [DirectMesh](https://github.com/lonewolf0622/Mesh-Shaders-for-Rdna-1-) is a patched
 RADV that adds driver barycentrics (and mesh shaders) on RDNA 1. xmem needs its own
-patched Mesa, so DirectMesh cannot be loaded as is. A comparison of its barycentrics
-against `VICTORY_PASSED_BARY=1` on this branch is in progress; this section will say
-how to try it.
+patched Mesa, so DirectMesh cannot be loaded as is; `tools/directmesh-mesa.sh` ports
+its barycentric part (not the mesh shaders) onto xmem's Mesa and builds it as a
+second driver next to the normal one:
+
+```sh
+./setup.sh mesa                  # if not done yet: the normal patched Mesa
+./tools/directmesh-mesa.sh       # several minutes; writes deps/mesa-dm-inst
+```
+
+Then in `run.conf`, in place of `VICTORY_PASSED_BARY=1` and `VICTORY_BARY_FLAT=1`:
+
+```sh
+VICTORY_VK_DRIVER=/path/to/VIctory-xmem/deps/mesa-dm-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+VICTORY_PASSED_BARY=0
+VICTORY_BARY_FLAT=0
+```
+
+(the script prints the exact path). Remove those lines to go back. The first start
+translates the shaders again.
+
+Compared on the same save and scenes (RX 5700, 2026-12-09):
+
+| | `VICTORY_PASSED_BARY=1` (stock driver) | DirectMesh driver |
+|---|---|---|
+| Errors, GPU resets | none | none |
+| Pipelines refused by the host | 44 | 44 |
+| Typical scene, FPS median | 10.4 | 11.5 |
+| Crowded hall (same spot) | 9.5 FPS, 105 ms GPU | 9.4 FPS, 107 ms GPU |
+| Picture | correct | identical |
+
+Both work and the speed difference is within scene noise, so `VICTORY_PASSED_BARY=1`
+stays the recommended setting: it needs no second driver. The DirectMesh driver is
+there to compare, or if the passed barycentrics misbehave somewhere.
 
 ## Reporting
 
 Please open issues on this fork, not upstream, for anything RDNA 1 specific. Include
-your card, `run.conf` (without `GAME`), and the log from `local/run/`.
+your card, `run.conf` (without `GAME`), which driver you used, and the log from
+`local/run/`.
