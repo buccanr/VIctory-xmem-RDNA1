@@ -259,17 +259,17 @@ pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
 /// call ([`crate::host::HostList::title_call`]).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    // Whatever it records may write what an open window's passes read.
+    // This call may write what the open window reads, so close it.
     settle_windows(this, true);
     let list = host_list_held(this)?;
     list.title_call();
     Some(list)
 }
 
-/// As [`with_state`], for a call that cannot write what a window of
-/// expanded mesh draws reads (a draw, a mesh draw, targets, viewports and
-/// the like: what a draw that stores does ends the window in the draw
-/// state): the open window stays open.
+/// Like [`with_state`], but keeps the open window of expanded mesh draws.
+/// Used for calls that cannot write what the window reads: draws, mesh
+/// draws, targets, viewports and similar.
+/// A draw whose shaders store still closes the window (in the draw state).
 #[cfg(windows)]
 fn with_state_keep(
     this: This,
@@ -283,23 +283,23 @@ fn with_state_keep(
     settle_windows(this, false);
 }
 
-/// A host list for a window's passes (`crate::draw::MeshWindow`).
+/// A new host list for a window's passes (`crate::draw::MeshWindow`).
 #[cfg(windows)]
 pub(crate) fn side_list() -> Option<crate::host::HostList> {
     fresh_list(0)
 }
 
-/// Puts the side lists of the windows of expanded mesh draws that closed
-/// before the parts their draws are in (`end_open`: the open one closes
-/// first). Waits recorded before the part that is still being recorded
-/// stand before its window's lists.
+/// Inserts the side lists of closed windows before the part that holds
+/// their draws. With `end_open`, the open window is closed first.
+/// If that part is still being recorded, its pending waits move to the
+/// first side list.
 #[cfg(windows)]
 fn settle_windows(this: This, end_open: bool) {
     if this.is_null() {
         return;
     }
-    // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time.
+    // SAFETY: the title passes one of our lists. Only one thread records
+    // a list at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let done = {
         let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,17 +322,17 @@ fn settle_windows(this: This, end_open: bool) {
     }
 }
 
-/// Before a mesh draw that opens a window of expanded mesh draws: the
-/// title list is cut there (unless nothing was recorded on its host list
-/// yet), so that the window's side lists can go between what came before
-/// and the part its draws are in.
+/// Called before a mesh draw that opens a window.
+/// Cuts the title list here, unless its host list is still empty.
+/// The window's side lists then go between the earlier part and the part
+/// that holds the draws.
 #[cfg(windows)]
 fn prepare_mesh_window(this: This) {
     if this.is_null() {
         return;
     }
     {
-        // SAFETY: as in `settle_windows`.
+        // SAFETY: same as in `settle_windows`.
         let list = unsafe { &*this.cast::<List>() };
         if !list
             .state
@@ -344,7 +344,7 @@ fn prepare_mesh_window(this: This) {
         }
     }
     settle_windows(this, false);
-    // SAFETY: as in `settle_windows`.
+    // SAFETY: same as in `settle_windows`.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let Some(current) = list.host.as_ref() else {
         return;
@@ -971,7 +971,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
-        // Windows closed and not placed yet go with the recording too.
+        // Drop windows that are closed but not placed yet, with the rest.
         settle_windows(this, true);
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.

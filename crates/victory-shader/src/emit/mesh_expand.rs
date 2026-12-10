@@ -92,12 +92,13 @@ impl Layout {
         })
     }
 
-    /// Where `group`'s record starts, in bytes from the root view: the
-    /// draw's first word there holds where its records start (written by
-    /// the host's arguments pass, `victory-gpu`'s `mesh_expansion`), so a
-    /// run of draws can share one buffer without the host knowing on the
-    /// processor how many groups each one asks for. `uav`: the compute
-    /// pass's view (a UAV), else the vertex shader's (an SRV).
+    /// The byte offset of `group`'s record from the root view.
+    /// Word 0 at the root view is the offset of the draw's records. The
+    /// host's arguments pass writes it (`victory-gpu`'s `mesh_expansion`).
+    /// This lets many draws share one buffer, even when the CPU does not
+    /// know how many groups each draw has.
+    /// `uav`: read through the compute pass's UAV; otherwise through the
+    /// vertex shader's SRV.
     pub(super) fn group_base(self, s: &mut Shader, group: V, uav: bool) -> V {
         let b = s.entry;
         let handle = if uav {
@@ -402,10 +403,11 @@ mod tests {
         })
     }
 
-    /// A group's record: a word a primitive, then a vertex a stride of its
-    /// written flag and its rows; the vertex shader that reads it declares
-    /// the title's outputs (and, with passed barycentrics, their two rows);
-    /// the validator, where there is one, accepts it.
+    /// A group's record: one word per primitive, then one stride per vertex
+    /// (its written flag and its rows).
+    /// The vertex shader that reads it declares the title's outputs, plus
+    /// the two barycentric rows when barycentrics are passed.
+    /// The validator, where there is one, accepts it.
     #[test]
     fn a_mesh_group_is_laid_out_and_drawn_from_its_record() {
         let outputs = vec![element("SV_Position", 3, 9, 0, 4), element("TEXCOORD", 0, 9, 1, 2)];
