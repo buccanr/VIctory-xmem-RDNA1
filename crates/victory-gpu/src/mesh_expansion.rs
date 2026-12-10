@@ -428,3 +428,32 @@ pub(crate) fn indirect_line(frames: f64) {
 pub(crate) fn take_counts() -> [u64; 4] {
     [&DIRECT, &INDIRECT, &GROUPS, &TOO_BIG].map(|c| c.swap(0, Ordering::Relaxed))
 }
+
+/// Named spans around the expansion's GPU work (`VICTORY_MESH_MARKERS=1`),
+/// for a Radeon GPU Profiler capture: vkd3d-proton turns them into debug
+/// labels and RADV's thread trace shows them as user events.
+pub(crate) fn begin_marker(list: &HostList, name: &'static std::ffi::CStr) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_MESH_MARKERS")) {
+        return;
+    }
+    let bytes = name.to_bytes_with_nul();
+    // SAFETY: an open list; metadata 1 is an ANSI string with its nul.
+    unsafe { list.list.BeginEvent(1, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
+    MARKED.with(|m| m.set(m.get() + 1));
+}
+
+/// Ends the span [`begin_marker`] opened, if it opened one.
+pub(crate) fn end_marker(list: &HostList) {
+    MARKED.with(|m| {
+        if m.get() > 0 {
+            m.set(m.get() - 1);
+            // SAFETY: an open list with a span of ours open.
+            unsafe { list.list.EndEvent() };
+        }
+    });
+}
+
+thread_local! {
+    static MARKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}

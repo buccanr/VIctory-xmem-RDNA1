@@ -6279,15 +6279,20 @@ impl State {
                 Err(_) => (Some(host_signature(2, 12)?), Some(host_signature(0, 16)?)),
             };
             if let Err(source) = work {
-                if !slot.indirect_args(list, source, m.group_bytes, m.group_vertices) {
+                me::begin_marker(list, c"mesh-expand-args");
+                let made = slot.indirect_args(list, source, m.group_bytes, m.group_vertices);
+                me::end_marker(list);
+                if !made {
                     return None;
                 }
                 // Our pass bound its own compute pipeline.
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
+            me::begin_marker(list, c"mesh-expand-cs");
             slot.for_writes(list);
             if !self.bind_from(list, &m.expansion, true, false) {
+                me::end_marker(list);
                 return None;
             }
             // SAFETY: a live buffer the list keeps.
@@ -6304,6 +6309,7 @@ impl State {
                 }
             }
             slot.for_reads(list);
+            me::end_marker(list);
             if !self.prepare_for(list, false, true) {
                 return None;
             }
@@ -6316,6 +6322,7 @@ impl State {
             self.root_view_at(list, false, m.srv, records, true);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("expanded mesh {work:?}"), false));
+            me::begin_marker(list, c"mesh-expand-draw");
             // SAFETY: an open list with the draw bound and the records readable.
             unsafe {
                 l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -6325,6 +6332,7 @@ impl State {
                     _ => unreachable!(),
                 }
             }
+            me::end_marker(list);
             if self.topology_set {
                 self.set_topology(list, self.topology);
             }
