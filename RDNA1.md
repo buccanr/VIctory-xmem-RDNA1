@@ -67,9 +67,13 @@ Measured on an RX 5700 (8 GB) with a Ryzen 7 3700X, this branch, 2026-12-09:
 
 - Intro and prologue play with no GPU reset and no error in the log; on an earlier
   base (2026-12-07) the big open-world flashback played too.
-- Prison interiors 7-24 FPS, about 10 FPS in a typical scene (GPU busy ~100%, video
-  memory ~90% used); the crowded hall about 9.5 FPS. Open world about 5 FPS
-  (2026-12-07).
+- Since 2026-12-10, expanded mesh draws are batched (`VICTORY_MESH_WINDOW`, on by
+  default). Measured the same way: the crowded hall 20.4 FPS (GPU 49 ms, was about
+  9.5 FPS / 105 ms), the cell 21.2 FPS, the corridor 30.3 FPS; lowest about 17 FPS.
+  If something draws wrong, try `VICTORY_MESH_WINDOW=1` in `run.conf` (no batching)
+  and tell us whether it goes away.
+- Before batching (2026-12-09): prison interiors 7-24 FPS, about 10 FPS in a typical
+  scene (GPU busy ~100%, video memory ~90% used). Open world about 5 FPS (2026-12-07).
 - Faces, characters, glass and lighting draw correctly.
 - Known glitches: textures arriving late (black or blurry for a moment), a few
   rainbow-noise textures, white specks on character edges.
