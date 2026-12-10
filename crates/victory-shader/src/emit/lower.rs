@@ -8156,7 +8156,7 @@ impl<'a> Lower<'a> {
     fn expansion_prologue(&mut self, layout: super::mesh_expand::Layout, threads: u32) {
         use super::mesh_expand::{CULLED, write};
         let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
-        let base = layout.group_base(&mut self.s, group);
+        let base = layout.group_base(&mut self.s, group, true);
         self.expansion_base = Some(base);
         let lane = self.mesh_thread();
         for (is_vertex, count) in [(false, layout.primitives), (true, layout.vertices)] {

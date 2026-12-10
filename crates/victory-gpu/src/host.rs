@@ -9133,10 +9133,14 @@ impl Meter {
             {
                 let [direct, indirect, groups, too_big] =
                     crate::mesh_expansion::take_counts().map(|n| n as f64 / frames);
+                let [windows, windowed] = crate::draw::MESH_WINDOWS
+                    .each_ref()
+                    .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
                 if direct + indirect + too_big > 0.0 {
                     tracing::info!(
                         "expanded mesh draws per frame (no host mesh shaders): {direct:.0} direct, {indirect:.0} indirect, \
-                         {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB)"
+                         {groups:.0} direct groups, {too_big:.1} dropped for want of room (VICTORY_MESH_EXPANSION_MB); \
+                         {windows:.0} windows holding {windowed:.0} of them (VICTORY_MESH_WINDOW), the rest each on its own"
                     );
                 }
                 crate::mesh_expansion::indirect_line(frames);

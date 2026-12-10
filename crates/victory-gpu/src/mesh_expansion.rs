@@ -5,16 +5,24 @@
 //! `group_vertices` vertices an instance, one instance a group, pulls the
 //! triangles from it ([`crate::pipeline::host::MeshDraw`]).
 //!
-//! Each host list takes one buffer of a small ring
-//! (`VICTORY_MESH_EXPANSION_MB`, default 128 MiB split over two), so the
-//! list before it may still read its own while this one writes. Every
-//! expanded draw writes its records from the start of the buffer: the
-//! transition back to unordered access orders the writes after the last
-//! draw's reads.
+//! Expanded draws are recorded in windows (`VICTORY_MESH_WINDOW` draws at
+//! most, default 128): a run of them on a title list with nothing between
+//! them that could write what they read. A window takes one buffer of a
+//! small ring (`VICTORY_MESH_EXPANSION_MB`, default 128 MiB split over two)
+//! and is recorded on three host lists that run in this order: the
+//! arguments passes of its draws (one each, on the GPU, with no barrier
+//! between them: each allocates its draw's records from the window's
+//! counter and writes their start into the draw's header, and the draw's
+//! dispatch and draw arguments), then the expansion passes (likewise), then
+//! the title's list itself, cut where the window opened, with the draws
+//! among the title's other commands. So the passes no longer stand between
+//! the title's draws: one wait for each stage a window instead of three
+//! barriers and a render pass broken a draw (RGP, RX 5700, 2026-12-10:
+//! 13-17 us a draw, ~7,000 draws a frame).
 //!
-//! An indirect mesh draw (one record, no count) is turned on the GPU by a
-//! small pass of ours into a dispatch and a draw; one that asks for more
-//! groups than the buffer holds runs empty. The pass counts what it read
+//! An indirect mesh draw (one record, no count) is turned on the GPU into a
+//! dispatch and a draw; one that asks for more groups than the buffer, or
+//! than what is left of its window, holds runs empty. The pass counts what it read
 //! into a mapped buffer of ours ([`indirect_line`]): the draws it emptied
 //! for want of room were not counted anywhere before (the faces of the
 //! close, detailed models, 2026-12-02: drawn through the title's
@@ -38,8 +46,10 @@ pub(crate) static INDIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TOO_BIG: AtomicU64 = AtomicU64::new(0);
 
-/// One buffer of the ring: the records, and the arguments of an indirect
-/// draw (a dispatch at 0, a draw at 16).
+/// One buffer of the ring: the records, preceded by one header a draw of a
+/// window (word 0: where the draw's records start, from the header), and
+/// the arguments of a window's draws (a dispatch at 32 k, a draw at
+/// 32 k + 16) with the window's allocation counter after them.
 pub(crate) struct Scratch {
     pub(crate) records: ID3D12Resource,
     pub(crate) args: ID3D12Resource,
@@ -51,11 +61,16 @@ unsafe impl Send for Scratch {}
 // SAFETY: as above.
 unsafe impl Sync for Scratch {}
 
-/// A list's buffer and the states this list has put its parts in.
-pub(crate) struct Slot {
-    pub(crate) scratch: Arc<Scratch>,
-    records: D3D12_RESOURCE_STATES,
-    args: D3D12_RESOURCE_STATES,
+/// The most draws a window holds (`VICTORY_MESH_WINDOW`, default 128).
+pub(crate) fn window_draws() -> u32 {
+    static DRAWS: OnceLock<u32> = OnceLock::new();
+    *DRAWS.get_or_init(|| {
+        std::env::var("VICTORY_MESH_WINDOW")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(128)
+            .clamp(1, 1024)
+    })
 }
 
 const RING: usize = 2;
@@ -75,7 +90,7 @@ fn ring() -> Option<&'static [Arc<Scratch>]> {
                 .map(|_| {
                     Some(Arc::new(Scratch {
                         records: h.uav_buffer(bytes)?,
-                        args: h.uav_buffer(256)?,
+                        args: h.uav_buffer(u64::from(window_draws()) * 32 + 256)?,
                         bytes,
                     }))
                 })
@@ -95,7 +110,7 @@ fn ring() -> Option<&'static [Arc<Scratch>]> {
 
 /// Words the indirect arguments pass adds to (never zeroed; the frame line
 /// takes differences): see `ARGS`.
-const STAT_WORDS: usize = 7;
+const STAT_WORDS: usize = 8;
 const STAT_BYTES: usize = STAT_WORDS * 4;
 
 /// The mapped buffer of those words, shared by every list (atomics only).
@@ -126,24 +141,67 @@ fn stats() -> Option<&'static Stats> {
         .as_ref()
 }
 
-/// What tells a list's first expanded draw (`HostList::first_use`).
-const FIRST_USE: usize = usize::MAX - 0x6d65;
+/// Where the records start in a buffer: after the headers, 256-aligned.
+fn records_start() -> u64 {
+    (u64::from(window_draws()) * 16).next_multiple_of(256)
+}
 
-/// The list's buffer, taken from the ring on its first expanded draw.
-pub(crate) fn slot<'a>(list: &HostList, slot: &'a mut Option<Slot>) -> Option<&'a mut Slot> {
-    if list.first_use(FIRST_USE) || slot.is_none() {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let ring = ring()?;
-        let scratch = ring[NEXT.fetch_add(1, Ordering::Relaxed) % ring.len()].clone();
-        list.keep(&scratch.records);
-        list.keep(&scratch.args);
-        *slot = Some(Slot {
-            scratch,
+/// A buffer of the ring for a window. Windows follow one another in
+/// submission order, and every host list leaves the buffers in the common
+/// state when it closes (`HostList::mesh_left`), so a window may use the
+/// whole buffer from its start: the transitions at the end of the lists
+/// before it order their reads before its writes.
+pub(crate) fn take_scratch(list: &HostList) -> Option<Arc<Scratch>> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let ring = ring()?;
+    let scratch = ring[NEXT.fetch_add(1, Ordering::Relaxed) % ring.len()].clone();
+    list.keep(&scratch.records);
+    list.keep(&scratch.args);
+    Some(scratch)
+}
+
+/// The states one host list has put a window's buffers in (each list
+/// starts from the common state).
+#[derive(Clone, Copy)]
+pub(crate) struct States {
+    records: D3D12_RESOURCE_STATES,
+    args: D3D12_RESOURCE_STATES,
+}
+
+impl Default for States {
+    fn default() -> Self {
+        Self {
             records: D3D12_RESOURCE_STATE_COMMON,
             args: D3D12_RESOURCE_STATE_COMMON,
-        });
+        }
     }
-    slot.as_mut()
+}
+
+impl States {
+    /// Moves the buffers to `records` and `args` on `list` (with a UAV
+    /// barrier first if `uav`), and notes for the list's close where they
+    /// were left.
+    pub(crate) fn want(
+        &mut self,
+        list: &HostList,
+        scratch: &Scratch,
+        records: D3D12_RESOURCE_STATES,
+        args: D3D12_RESOURCE_STATES,
+        uav: bool,
+    ) {
+        barriers(
+            list,
+            &mut [
+                (&scratch.records, &mut self.records, records),
+                (&scratch.args, &mut self.args, args),
+            ],
+            uav,
+        );
+        list.mesh_left([
+            (scratch.records.clone(), self.records),
+            (scratch.args.clone(), self.args),
+        ]);
+    }
 }
 
 fn barriers(
@@ -180,117 +238,109 @@ fn barriers(
     }
 }
 
-impl Slot {
-    /// Before the expansion pass: the records writable, after the
-    /// previous draw's reads.
-    pub(crate) fn for_writes(&mut self, list: &HostList) {
-        let records = self.scratch.records.clone();
-        barriers(
-            list,
-            &mut [(
-                &records,
-                &mut self.records,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )],
-            false,
-        );
-    }
+/// The address of draw `slot`'s header: the root view both the expansion
+/// pass and the draw are given.
+pub(crate) fn header(scratch: &Scratch, slot: u32) -> u64 {
+    // SAFETY: a live buffer.
+    unsafe { scratch.records.GetGPUVirtualAddress() + u64::from(slot) * 16 }
+}
 
-    /// For the list's close: the buffers' states as the list leaves them.
-    pub(crate) fn left(&self) -> [(ID3D12Resource, D3D12_RESOURCE_STATES); 2] {
-        [
-            (self.scratch.records.clone(), self.records),
-            (self.scratch.args.clone(), self.args),
-        ]
-    }
+/// Where draw `slot`'s dispatch is in the arguments (its draw is 16 after).
+pub(crate) fn dispatch_at(slot: u32) -> u64 {
+    u64::from(slot) * 32
+}
 
-    /// Before the draw: the records readable by the vertex stage, after
-    /// the pass's writes.
-    pub(crate) fn for_reads(&mut self, list: &HostList) {
-        let records = self.scratch.records.clone();
-        barriers(
-            list,
-            &mut [(
-                &records,
-                &mut self.records,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )],
-            false,
-        );
-    }
-
-    /// The arguments of an indirect expanded draw: our pass reads the
-    /// title's record at `source` (4-byte aligned) and writes a dispatch
-    /// of the expansion pass and a draw of its triangles, both empty if
-    /// the record asks for more groups than the buffer holds. Leaves the
-    /// arguments readable as such. Binds a compute pipeline of its own:
-    /// the caller binds again after it.
-    pub(crate) fn indirect_args(&mut self, list: &HostList, source: u64, group_bytes: u32, group_vertices: u32) -> bool {
-        let Some(a) = args_pass() else {
-            return false;
+/// Records the arguments pass of a window on `list` (its buffers writable):
+/// `slot: None` clears the window's allocation counter (a UAV barrier must
+/// follow before the first draw's pass); else draw `slot` of `work` groups
+/// (`Ok`), or of the title's record at `Err(address)`. The pass allocates
+/// the draw's records, writes their start into its header and its dispatch
+/// and draw into the arguments; a draw that does not fit what is left of
+/// the buffer is emptied (counted). Binds a compute pipeline of its own.
+pub(crate) fn args_pass_for(
+    list: &HostList,
+    scratch: &Scratch,
+    slot: Option<u32>,
+    work: Result<u32, u64>,
+    group_vertices: u32,
+    group_bytes: u32,
+) -> bool {
+    let Some(a) = args_pass() else {
+        return false;
+    };
+    let start = records_start();
+    let room_units = (scratch.bytes.saturating_sub(start) / 256).min(u64::from(u32::MAX)) as u32;
+    let constants = [
+        slot.unwrap_or(u32::MAX),
+        group_vertices,
+        group_bytes,
+        match work {
+            Ok(groups) => groups,
+            Err(_) => u32::MAX,
+        },
+        window_draws(),
+        room_units,
+        start as u32,
+    ];
+    // SAFETY: an open list; our root signature and pipeline; the source is
+    // a live title buffer (or our own arguments, not read, for a direct
+    // draw or the reset).
+    unsafe {
+        let l = &list.list;
+        let counts = match stats() {
+            Some(st) => {
+                list.keep(&st.buffer);
+                st.buffer.GetGPUVirtualAddress()
+            }
+            None => scratch.args.GetGPUVirtualAddress() + u64::from(window_draws()) * 32 + 64,
         };
-        let most = (self.scratch.bytes / u64::from(group_bytes.max(1))).min(u64::from(u32::MAX)) as u32;
-        let args = self.scratch.args.clone();
-        barriers(
-            list,
-            &mut [(&args, &mut self.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
-            true,
-        );
-        let constants = [group_vertices, most];
-        // SAFETY: an open list; our root signature and pipeline; `source`
-        // is a live title buffer copy, the arguments ours. Without the
-        // counts buffer the pass counts into the unused end of the
-        // arguments (past the draw at 16).
-        unsafe {
-            let l = &list.list;
-            let counts = match stats() {
-                Some(st) => {
-                    list.keep(&st.buffer);
-                    st.buffer.GetGPUVirtualAddress()
-                }
-                None => args.GetGPUVirtualAddress() + 128,
-            };
-            l.SetComputeRootSignature(&a.root);
-            l.SetPipelineState(&a.pso);
-            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, source);
-            l.SetComputeRootUnorderedAccessView(2, args.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(3, counts);
-            l.Dispatch(1, 1, 1);
-        }
-        barriers(
-            list,
-            &mut [(
-                &args,
-                &mut self.args,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            )],
-            true,
-        );
-        true
+        let source = match work {
+            Err(address) => address,
+            Ok(_) => scratch.args.GetGPUVirtualAddress(),
+        };
+        l.SetComputeRootSignature(&a.root);
+        l.SetPipelineState(&a.pso);
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, source);
+        l.SetComputeRootUnorderedAccessView(2, scratch.args.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, counts);
+        l.SetComputeRootUnorderedAccessView(4, scratch.records.GetGPUVirtualAddress());
+        l.Dispatch(1, 1, 1);
     }
+    true
 }
 
 const ARGS: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Draw : register(b0) {
+    uint slot;            // the draw's place in its window; ~0: clear the counter
     uint group_vertices;
-    uint most;
+    uint group_bytes;
+    uint direct;          // groups of a direct draw; ~0: read the title's record
+    uint heads;           // headers a window has (the counter is at 32 heads)
+    uint room;            // 256-byte units of records a window has
+    uint start;           // where the records start, in bytes
 };
 ByteAddressBuffer src : register(t0);
-RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer args : register(u0);
 // Counts, added to and never zeroed (the frame line takes differences):
 // 0 draws read, 1 emptied for want of room (more groups than `most`, or a
 // dimension past 65535), 2 records with y or z above 1 (the expansion
 // indexes records by group x alone: those groups share records), 3 groups
 // asked in all (clamped to 2^20 a draw), 4 the largest count asked, 5 the
-// largest emptied for room, 6 records of 0.
+// largest emptied for room, 6 records of 0, 7 emptied for want of room
+// left in their window.
 RWByteAddressBuffer counts : register(u1);
+RWByteAddressBuffer records : register(u2);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
-    uint3 g = src.Load3(0);
     uint was;
+    if (slot == 0xffffffffu) {
+        args.Store(heads * 32u, 0u);
+        return;
+    }
+    uint3 g = direct == 0xffffffffu ? src.Load3(0) : uint3(direct, 1u, 1u);
     counts.InterlockedAdd(0, 1u, was);
     if (g.y > 1u || g.z > 1u) {
         counts.InterlockedAdd(8, 1u, was);
@@ -302,14 +352,27 @@ void main() {
     if (n == 0u) {
         counts.InterlockedAdd(24, 1u, was);
     }
+    uint most = (room * 256u) / max(group_bytes, 1u);
     if (n > most) {
         counts.InterlockedAdd(4, 1u, was);
         counts.InterlockedMax(20, n, was);
         g = uint3(0, 0, 0);
         n = 0;
     }
-    dst.Store3(0, g);
-    dst.Store4(16, uint4(group_vertices, n, 0, 0));
+    uint at = 0u;
+    if (n != 0u) {
+        uint units = (n * group_bytes + 255u) / 256u;
+        args.InterlockedAdd(heads * 32u, units, at);
+        if (at > room || units > room - at) {
+            counts.InterlockedAdd(28, 1u, was);
+            g = uint3(0, 0, 0);
+            n = 0;
+            at = 0u;
+        }
+    }
+    records.Store(slot * 16u, start + at * 256u - slot * 16u);
+    args.Store3(slot * 32u, g);
+    args.Store4(slot * 32u + 16u, uint4(group_vertices, n, 0, 0));
 }
 "#;
 
@@ -411,12 +474,13 @@ pub(crate) fn indirect_line(frames: f64) {
     }
     let mib = ring().map_or(0, |r| r[0].bytes >> 20);
     let line = format!(
-        "indirect expanded mesh draws per frame: {:.0} read, {:.2} emptied for want of room ({mib} MiB a buffer, \
-         VICTORY_MESH_EXPANSION_MB), {:.2} with y or z above 1, {:.0} empty records, {:.0} groups asked; \
-         the largest count asked so far {}, the largest emptied for room {}",
-        d[0], d[1], d[2], d[6], d[3], now[4], now[5]
+        "expanded mesh draws per frame: {:.0} read, {:.2} emptied for want of room ({mib} MiB a buffer, \
+         VICTORY_MESH_EXPANSION_MB), {:.2} emptied for want of room left in their window, {:.2} with y or z \
+         above 1, {:.0} empty records, {:.0} groups asked; the largest count asked so far {}, the largest \
+         emptied for room {}",
+        d[0], d[1], d[7], d[2], d[6], d[3], now[4], now[5]
     );
-    if d[1] > 0.0 || largest_emptied_changed {
+    if d[1] > 0.0 || d[7] > 0.0 || largest_emptied_changed {
         tracing::warn!("{line}");
     } else {
         tracing::info!("{line}");
