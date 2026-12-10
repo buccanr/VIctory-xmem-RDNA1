@@ -1,9 +1,9 @@
 //! Barycentrics on a host without them, for pixel shaders (RADV on RDNA1 has
 //! no VK_KHR_fragment_shader_barycentric; `lower.rs`): a translated pixel
 //! shader reads them from [`BARY_NAME`] inputs in rows [`BARY_ROW`] and the
-//! one after. The mesh expansion's vertex shader writes them; behind any
-//! other vertex shader, this geometry shader does (`VICTORY_PASSED_BARY=1`):
-//! it passes each triangle
+//! one after. The mesh expansion's vertex shader writes them. After any
+//! other vertex shader, this geometry shader writes them
+//! (`VICTORY_PASSED_BARY=1`). It passes each triangle
 //! on unchanged, its vertices' outputs register for register, and adds the
 //! corners' barycentrics (1, 0, 0), (0, 1, 0), (0, 0, 1), which the
 //! rasteriser interpolates into the pixel's own. A primitive id the pixel

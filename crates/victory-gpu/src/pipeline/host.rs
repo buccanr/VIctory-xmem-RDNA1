@@ -549,8 +549,8 @@ pub(crate) struct HostPipeline {
     pub(crate) samples: u32,
     /// Pipeline sample mask (`u32::MAX` for compute).
     pub(crate) sample_mask: u32,
-    /// A mesh pipeline drawn without mesh shaders: the compute pass that
-    /// expands it and what its draw needs.
+    /// For a mesh pipeline drawn without mesh shaders: the compute pass that
+    /// expands it, and what its draw needs.
     pub(crate) mesh_draw: Option<Box<MeshDraw>>,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
@@ -560,7 +560,7 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
-/// A stage's translation: its quad sample mask variant or the plain one.
+/// A stage's translation: the quad sample mask variant, or the plain one.
 fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     if quad {
         s.quad_translated()
@@ -569,10 +569,11 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     }
 }
 
-/// A root signature's parameters, the table ranges they point at (alive
-/// until the root signature is made) and the static samplers, for the
-/// translated shaders of `stages` (shader, visibility, quad variant), with
-/// the root parameters each stage's bindings got.
+/// Builds the root signature parts for the translated shaders of `stages`
+/// (shader, visibility, quad variant).
+/// Returns the parameters, the table ranges they point at, the static
+/// samplers, and the root parameters given to each stage's bindings.
+/// The ranges must stay alive until the root signature is made.
 struct RootParts {
     params: Vec<D3D12_ROOT_PARAMETER1>,
     ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
@@ -744,29 +745,30 @@ fn root_parts(
 }
 
 /// Pipelines whose pixel shader reads passed barycentrics (host without
-/// them), by who writes them: the expansion's vertex shader, a geometry
-/// stage ([`victory_shader::emit::barycentric_gs`]); and those with no stage
-/// to (refused).
+/// them), by what writes them: the expansion's vertex shader, or a geometry
+/// stage ([`victory_shader::emit::barycentric_gs`]). If no stage can write
+/// them, the pipeline is refused.
 static BARY_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static BARY_GS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static BARY_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// `VICTORY_MESH_EXPANSION=1`: mesh pipelines on a host without mesh
-/// shaders are expanded ([`expanded_mesh_pipeline`]) instead of refused.
+/// `VICTORY_MESH_EXPANSION=1`: on a host without mesh shaders, expand mesh
+/// pipelines ([`expanded_mesh_pipeline`]) instead of refusing them.
 pub(crate) fn mesh_expansion_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_EXPANSION").is_some_and(|v| v == "1"))
 }
 
 /// A mesh pipeline drawn without mesh shaders (after ITzNomadic/VIctory,
-/// from DanShag/deVIant): a compute pass writes each group's record into
-/// a buffer, and a draw of `group_vertices` vertices per group (one
-/// instance a group) pulls the triangles from it with the title's pixel
-/// shader and state (`crate::mesh_expansion`).
+/// from DanShag/deVIant).
+/// A compute pass writes each group's record into a buffer. Then a draw
+/// pulls the triangles from it, with the title's pixel shader and state:
+/// one instance per group, `group_vertices` vertices per instance
+/// (`crate::mesh_expansion`).
 pub(crate) struct MeshDraw {
     /// The compute pass, bound with the title's mesh stage bindings.
     pub(crate) expansion: HostPipeline,
-    /// Root parameters of the buffer: the compute UAV, the draw's SRV.
+    /// The buffer's root parameters: the compute pass's UAV, the draw's SRV.
     pub(crate) uav: u32,
     pub(crate) srv: u32,
     pub(crate) group_bytes: u32,
@@ -805,7 +807,7 @@ fn expanded_mesh_pipeline(
     use victory_shader::emit::SLOT_MESH_DATA;
     let original = &mesh.translated().ok_or("mesh shader did not translate")?.host;
     let m = mesh.expanded_mesh()?;
-    // The pass is bound as the mesh stage was: the same bindings.
+    // The pass uses the same bindings as the mesh stage.
     if original.user_data != m.compute.user_data
         || original.static_samplers != m.compute.static_samplers
         || original.root_cbvs != m.compute.root_cbvs
@@ -814,8 +816,9 @@ fn expanded_mesh_pipeline(
     {
         return Err("expanded compute changed the title's mesh bindings".into());
     }
-    // The pixel stage as `HostPipeline::new_with_sample_mask` has it: the
-    // title's (or its quad mask variant), or the one made for a quad mask.
+    // The pixel stage, picked as in `HostPipeline::new_with_sample_mask`:
+    // the title's (or its quad mask variant), or the one made for a quad
+    // mask.
     let pixel = raster.first().map(|&(s, _, _)| s);
     let ps: &[u8] = match raster.first() {
         Some(&(s, _, stage_quad)) => &translation(s, stage_quad).ok_or("mesh pixel shader did not translate")?.host.dxil,
@@ -858,8 +861,8 @@ fn expanded_mesh_pipeline(
         false,
         expansion_param(D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_SHADER_VISIBILITY_VERTEX),
     )?;
-    // Under a quad mask variant all host samples are on, and the pixel
-    // stage discards per quad.
+    // With a quad mask variant, all host samples are on. The pixel stage
+    // discards per quad.
     let sample_mask = static_mask.unwrap_or(if quad { u32::MAX } else { g.sample_mask });
     let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         // SAFETY: a borrowed pointer the description never releases.

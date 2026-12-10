@@ -487,8 +487,8 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 }
 
 thread_local! {
-    /// Set by [`expand_mesh`] for the lowering it runs: the record layout
-    /// of the mesh expansion ([`super::mesh_expand`]).
+    /// The record layout of the mesh expansion ([`super::mesh_expand`]).
+    /// [`expand_mesh`] sets it for the lowering it runs.
     static EXPANSION: std::cell::Cell<Option<super::mesh_expand::Layout>> = const { std::cell::Cell::new(None) };
 }
 
@@ -8151,8 +8151,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Mesh expansion: this group's record, with every primitive culled and
-    /// every vertex unwritten until a lane exports it.
+    /// Mesh expansion: sets up this group's record. Every primitive starts
+    /// culled and every vertex unwritten, until a lane exports it.
     fn expansion_prologue(&mut self, layout: super::mesh_expand::Layout, threads: u32) {
         use super::mesh_expand::{CULLED, write};
         let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
@@ -19994,7 +19994,7 @@ impl<'a> Lower<'a> {
                 if stores.len() != usize::from(layout.clip_columns) {
                     return Err("a partial clip distance export in mesh expansion");
                 }
-                // Position and clip exports can be on different paths: a
+                // Position and clip exports can be on different paths. A
                 // vertex is readable once both flags are written.
                 let four = self.s.m.i32(4);
                 let marker = self.s.m.bin(self.cur, Bin::Add, vertex, four);

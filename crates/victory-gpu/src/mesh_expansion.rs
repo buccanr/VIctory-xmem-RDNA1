@@ -1,33 +1,36 @@
-//! Mesh draws on a host without mesh shaders, with `VICTORY_MESH_EXPANSION=1`
-//! (after ITzNomadic/VIctory and DanShag/deVIant): the title's mesh program runs as a compute pass that
-//! writes one record a group into a scratch buffer
-//! (`victory_shader::emit::MeshExpansion`), and a draw of
-//! `group_vertices` vertices an instance, one instance a group, pulls the
-//! triangles from it ([`crate::pipeline::host::MeshDraw`]).
+//! Mesh draws on a host without mesh shaders (`VICTORY_MESH_EXPANSION=1`,
+//! after ITzNomadic/VIctory and DanShag/deVIant).
+//! The title's mesh program runs as a compute pass. It writes one record
+//! per group into a scratch buffer (`victory_shader::emit::MeshExpansion`).
+//! Then a draw pulls the triangles from it: one instance per group,
+//! `group_vertices` vertices per instance
+//! ([`crate::pipeline::host::MeshDraw`]).
 //!
-//! Expanded draws are recorded in windows (`VICTORY_MESH_WINDOW` draws at
-//! most, default 128): a run of them on a title list with nothing between
-//! them that could write what they read. A window takes one buffer of a
-//! small ring (`VICTORY_MESH_EXPANSION_MB`, default 128 MiB split over two)
-//! and is recorded on three host lists that run in this order: the
-//! arguments passes of its draws (one each, on the GPU, with no barrier
-//! between them: each allocates its draw's records from the window's
-//! counter and writes their start into the draw's header, and the draw's
-//! dispatch and draw arguments), then the expansion passes (likewise), then
-//! the title's list itself, cut where the window opened, with the draws
-//! among the title's other commands. So the passes no longer stand between
-//! the title's draws: one wait for each stage a window instead of three
-//! barriers and a render pass broken a draw (RGP, RX 5700, 2026-12-10:
-//! 13-17 us a draw, ~7,000 draws a frame).
+//! Expanded draws are batched in windows. A window is a run of expanded
+//! draws on one title list, with nothing in between that could write what
+//! they read. It holds at most `VICTORY_MESH_WINDOW` draws (default 128).
 //!
-//! An indirect mesh draw (one record, no count) is turned on the GPU into a
-//! dispatch and a draw; one that asks for more groups than the buffer, or
-//! than what is left of its window, holds runs empty. The pass counts what it read
-//! into a mapped buffer of ours ([`indirect_line`]): the draws it emptied
-//! for want of room were not counted anywhere before (the faces of the
-//! close, detailed models, 2026-12-02: drawn through the title's
-//! pre-skinned meshlet cull 9f017d90 and one indirect record, and lost
-//! where the distant model with fewer meshlets is drawn).
+//! A window uses one buffer of a small ring (`VICTORY_MESH_EXPANSION_MB`,
+//! default 128 MiB split over two). It is recorded on three host lists,
+//! which run in this order:
+//! 1. The arguments list: one arguments pass per draw, with no barriers
+//!    between them. Each pass takes space for its draw's records from the
+//!    window's counter. It writes the start of that space into the draw's
+//!    header, and writes the draw's dispatch and draw arguments.
+//! 2. The expansion list: one expansion pass per draw, no barriers between.
+//! 3. The title list, cut where the window opened, with the draws.
+//!
+//! Before windows, every draw paid three barriers and a render pass break
+//! (RGP, RX 5700, 2026-12-10: 13-17 us per draw, ~7,000 draws per frame).
+//! A window pays one barrier per stage.
+//!
+//! An indirect mesh draw (one record, no count) is turned into a dispatch
+//! and a draw on the GPU. If it asks for more groups than the buffer, or
+//! than what is left in its window, it runs empty.
+//! The pass writes counts into a mapped buffer ([`indirect_line`]), so
+//! emptied draws show in the log. Before, they were lost silently: on
+//! 2026-12-02 the faces of close, detailed models went missing this way
+//! (pre-skinned meshlet cull 9f017d90, one indirect record).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -39,17 +42,18 @@ use windows::core::s;
 
 use crate::host::{HostList, host, transition};
 
-/// Draws expanded directly and indirectly, groups run, and draws dropped
-/// for want of room.
+/// Counters: direct draws, indirect draws, groups run, and draws dropped
+/// for lack of room.
 pub(crate) static DIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TOO_BIG: AtomicU64 = AtomicU64::new(0);
 
-/// One buffer of the ring: the records, preceded by one header a draw of a
-/// window (word 0: where the draw's records start, from the header), and
-/// the arguments of a window's draws (a dispatch at 32 k, a draw at
-/// 32 k + 16) with the window's allocation counter after them.
+/// One buffer of the ring.
+/// `records`: one 16-byte header per draw, then the records. Word 0 of a
+/// header is the offset of the draw's records, relative to the header.
+/// `args`: per draw k, a dispatch at 32 k and a draw at 32 k + 16. The
+/// window's allocation counter comes after them.
 pub(crate) struct Scratch {
     pub(crate) records: ID3D12Resource,
     pub(crate) args: ID3D12Resource,
@@ -61,7 +65,8 @@ unsafe impl Send for Scratch {}
 // SAFETY: as above.
 unsafe impl Sync for Scratch {}
 
-/// The most draws a window holds (`VICTORY_MESH_WINDOW`, default 128).
+/// The maximum number of draws in a window (`VICTORY_MESH_WINDOW`,
+/// default 128).
 pub(crate) fn window_draws() -> u32 {
     static DRAWS: OnceLock<u32> = OnceLock::new();
     *DRAWS.get_or_init(|| {
@@ -108,19 +113,20 @@ fn ring() -> Option<&'static [Arc<Scratch>]> {
         .as_deref()
 }
 
-/// Words the indirect arguments pass adds to (never zeroed; the frame line
-/// takes differences): see `ARGS`.
+/// Counters the arguments pass adds to (see `ARGS`).
+/// They are never reset. The frame line uses the difference.
 const STAT_WORDS: usize = 8;
 const STAT_BYTES: usize = STAT_WORDS * 4;
 
-/// The mapped buffer of those words, shared by every list (atomics only).
+/// The mapped buffer that holds those counters. All lists share it and
+/// only write it with atomics.
 struct Stats {
     buffer: ID3D12Resource,
     data: usize,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the mapping lives as long as the
-// buffer, and only GPU atomics write it.
+// SAFETY: D3D12 objects are free-threaded. The mapping lives as long as
+// the buffer, and only GPU atomics write it.
 unsafe impl Send for Stats {}
 // SAFETY: as above.
 unsafe impl Sync for Stats {}
@@ -131,7 +137,7 @@ fn stats() -> Option<&'static Stats> {
         .get_or_init(|| {
             let (buffer, data) = host()?.shared_buffer(STAT_BYTES as u64)?;
             crate::host::name(&buffer, || "mesh expansion indirect counts".into());
-            // SAFETY: the buffer's own mapped words, before any pass uses them.
+            // SAFETY: the buffer's own mapped words. No pass uses them yet.
             unsafe { std::ptr::write_bytes(data, 0, STAT_BYTES) };
             Some(Stats {
                 buffer,
@@ -141,16 +147,16 @@ fn stats() -> Option<&'static Stats> {
         .as_ref()
 }
 
-/// Where the records start in a buffer: after the headers, 256-aligned.
+/// The offset of the records in a buffer: after the headers, 256-aligned.
 fn records_start() -> u64 {
     (u64::from(window_draws()) * 16).next_multiple_of(256)
 }
 
-/// A buffer of the ring for a window. Windows follow one another in
-/// submission order, and every host list leaves the buffers in the common
-/// state when it closes (`HostList::mesh_left`), so a window may use the
-/// whole buffer from its start: the transitions at the end of the lists
-/// before it order their reads before its writes.
+/// Takes the next buffer of the ring for a window.
+/// Each window can use the whole buffer. Windows run in submission order,
+/// and every host list returns the buffers to the common state when it
+/// closes (`HostList::mesh_left`). Those transitions make earlier reads
+/// finish before the next window writes.
 pub(crate) fn take_scratch(list: &HostList) -> Option<Arc<Scratch>> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let ring = ring()?;
@@ -160,8 +166,8 @@ pub(crate) fn take_scratch(list: &HostList) -> Option<Arc<Scratch>> {
     Some(scratch)
 }
 
-/// The states one host list has put a window's buffers in (each list
-/// starts from the common state).
+/// The state of a window's buffers on one host list.
+/// Every list starts in the common state.
 #[derive(Clone, Copy)]
 pub(crate) struct States {
     records: D3D12_RESOURCE_STATES,
@@ -178,9 +184,9 @@ impl Default for States {
 }
 
 impl States {
-    /// Moves the buffers to `records` and `args` on `list` (with a UAV
-    /// barrier first if `uav`), and notes for the list's close where they
-    /// were left.
+    /// Moves the buffers to the `records` and `args` states on `list`.
+    /// With `uav`, adds a UAV barrier first.
+    /// Notes the final states so the list's close can reset them.
     pub(crate) fn want(
         &mut self,
         list: &HostList,
@@ -232,31 +238,34 @@ fn barriers(
         }
     }
     if !b.is_empty() {
-        // SAFETY: an open list; the barriers name live resources in the
+        // SAFETY: the list is open. The barriers name live resources in the
         // states this list left them in.
         unsafe { list.list.ResourceBarrier(&b) };
     }
 }
 
-/// The address of draw `slot`'s header: the root view both the expansion
-/// pass and the draw are given.
+/// The address of the header of draw `slot`.
+/// The expansion pass and the draw both get it as their root view.
 pub(crate) fn header(scratch: &Scratch, slot: u32) -> u64 {
-    // SAFETY: a live buffer.
+    // SAFETY: the buffer is alive.
     unsafe { scratch.records.GetGPUVirtualAddress() + u64::from(slot) * 16 }
 }
 
-/// Where draw `slot`'s dispatch is in the arguments (its draw is 16 after).
+/// The offset of draw `slot`'s dispatch arguments. Its draw arguments are
+/// 16 bytes after.
 pub(crate) fn dispatch_at(slot: u32) -> u64 {
     u64::from(slot) * 32
 }
 
-/// Records the arguments pass of a window on `list` (its buffers writable):
-/// `slot: None` clears the window's allocation counter (a UAV barrier must
-/// follow before the first draw's pass); else draw `slot` of `work` groups
-/// (`Ok`), or of the title's record at `Err(address)`. The pass allocates
-/// the draw's records, writes their start into its header and its dispatch
-/// and draw into the arguments; a draw that does not fit what is left of
-/// the buffer is emptied (counted). Binds a compute pipeline of its own.
+/// Records an arguments pass on `list`. The buffers must be writable.
+/// With `slot: None`, it clears the window's allocation counter. A UAV
+/// barrier must follow before the first draw's pass.
+/// Otherwise it prepares draw `slot`. `work` is `Ok(groups)`, or
+/// `Err(address)` of the title's indirect record.
+/// The pass takes space for the draw's records and writes its offset into
+/// the header. It writes the dispatch and draw arguments. A draw that does
+/// not fit in the space left is emptied and counted.
+/// It binds its own compute pipeline.
 pub(crate) fn args_pass_for(
     list: &HostList,
     scratch: &Scratch,
@@ -282,9 +291,9 @@ pub(crate) fn args_pass_for(
         room_units,
         start as u32,
     ];
-    // SAFETY: an open list; our root signature and pipeline; the source is
-    // a live title buffer (or our own arguments, not read, for a direct
-    // draw or the reset).
+    // SAFETY: the list is open, and the root signature and pipeline are
+    // ours. The source is a live title buffer. For a direct draw or the
+    // reset it is our own arguments buffer, which is not read.
     unsafe {
         let l = &list.list;
         let counts = match stats() {
@@ -323,13 +332,17 @@ cbuffer Draw : register(b0) {
 };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer args : register(u0);
-// Counts, added to and never zeroed (the frame line takes differences):
-// 0 draws read, 1 emptied for want of room (more groups than `most`, or a
-// dimension past 65535), 2 records with y or z above 1 (the expansion
-// indexes records by group x alone: those groups share records), 3 groups
-// asked in all (clamped to 2^20 a draw), 4 the largest count asked, 5 the
-// largest emptied for room, 6 records of 0, 7 emptied for want of room
-// left in their window.
+// Counters. They are never reset; the frame line uses the difference.
+// 0: draws read.
+// 1: draws emptied for lack of room (more groups than `most`, or a
+//    dimension above 65535).
+// 2: records with y or z above 1. The expansion indexes records by group x
+//    only, so those groups share records.
+// 3: groups asked in total (at most 2^20 per draw).
+// 4: the largest count asked.
+// 5: the largest count emptied for lack of room.
+// 6: records of 0 groups.
+// 7: draws emptied because their window had no room left.
 RWByteAddressBuffer counts : register(u1);
 RWByteAddressBuffer records : register(u2);
 [RootSignature(RS)]
@@ -402,7 +415,8 @@ fn make_args_pass() -> windows::core::Result<ArgsPass> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    // SAFETY: the source and names outlive the call. The out pointers are
+    // ours.
     let compiled = unsafe {
         D3DCompile(
             ARGS.as_ptr().cast(),
@@ -432,7 +446,7 @@ fn make_args_pass() -> windows::core::Result<ArgsPass> {
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    // SAFETY: the blob's own bytes. The root signature is inside the shader.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -450,8 +464,8 @@ fn make_args_pass() -> windows::core::Result<ArgsPass> {
     }
 }
 
-/// For the frame line: what the indirect arguments pass counted since the
-/// last call (see `ARGS`), told only when it read any draw.
+/// For the frame line: what the arguments pass counted since the last call
+/// (see `ARGS`). Logs only when it read at least one draw.
 pub(crate) fn indirect_line(frames: f64) {
     use std::sync::Mutex;
     static LAST: Mutex<[u32; STAT_WORDS]> = Mutex::new([0; STAT_WORDS]);
@@ -487,22 +501,22 @@ pub(crate) fn indirect_line(frames: f64) {
     }
 }
 
-/// For the frame line: expanded draws (direct, indirect), groups, and draws
-/// too big for the buffer, since the last call.
+/// For the frame line: direct and indirect expanded draws, groups, and
+/// draws too big for the buffer, since the last call.
 pub(crate) fn take_counts() -> [u64; 4] {
     [&DIRECT, &INDIRECT, &GROUPS, &TOO_BIG].map(|c| c.swap(0, Ordering::Relaxed))
 }
 
-/// Named spans around the expansion's GPU work (`VICTORY_MESH_MARKERS=1`),
-/// for a Radeon GPU Profiler capture: vkd3d-proton turns them into debug
-/// labels and RADV's thread trace shows them as user events.
+/// Named spans around the expansion's GPU work (`VICTORY_MESH_MARKERS=1`).
+/// vkd3d-proton turns them into debug labels. In a Radeon GPU Profiler
+/// capture, they show as user events.
 pub(crate) fn begin_marker(list: &HostList, name: &'static std::ffi::CStr) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| crate::switch::on("VICTORY_MESH_MARKERS")) {
         return;
     }
     let bytes = name.to_bytes_with_nul();
-    // SAFETY: an open list; metadata 1 is an ANSI string with its nul.
+    // SAFETY: the list is open. Metadata 1 is a nul-terminated ANSI string.
     unsafe { list.list.BeginEvent(1, Some(bytes.as_ptr().cast()), bytes.len() as u32) };
     MARKED.with(|m| m.set(m.get() + 1));
 }
@@ -512,7 +526,7 @@ pub(crate) fn end_marker(list: &HostList) {
     MARKED.with(|m| {
         if m.get() > 0 {
             m.set(m.get() - 1);
-            // SAFETY: an open list with a span of ours open.
+            // SAFETY: the list is open and one of our spans is open.
             unsafe { list.list.EndEvent() };
         }
     });

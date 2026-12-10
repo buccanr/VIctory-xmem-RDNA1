@@ -1589,7 +1589,7 @@ pub(crate) struct HostList {
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many places of records of this recording are taken in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
-    /// The expansion buffers' states as the list's draws left them
+    /// The states this list's draws left the expansion buffers in
     /// ([`HostList::mesh_left`]).
     mesh_left: Mutex<Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>>,
     /// Refreshes of host copies that a thread of ours is still finding, and
@@ -7367,9 +7367,9 @@ impl HostList {
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
-    /// Notes the states the mesh expansion buffers are left in; the list
-    /// closes with them common, where the next list expects them (they
-    /// were left readable, and the list after assumed the common state).
+    /// Notes the states the mesh expansion buffers are left in.
+    /// At close, the list moves them back to the common state, which is
+    /// what the next list expects.
     pub(crate) fn mesh_left(&self, left: [(ID3D12Resource, D3D12_RESOURCE_STATES); 2]) {
         let mut all = self.mesh_left.lock().unwrap_or_else(|e| e.into_inner());
         for (buffer, state) in left {
@@ -7388,8 +7388,8 @@ impl HostList {
             .map(|(b, state)| transition(b, *state, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
-            // SAFETY: an open list and live buffers this recording left in
-            // the states noted.
+            // SAFETY: the list is open. The buffers are alive and in the
+            // noted states.
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
     }

@@ -636,9 +636,10 @@ impl Sent {
     }
 }
 
-/// A window of expanded mesh draws (`crate::mesh_expansion`): the side
-/// lists its passes are recorded on, which run before the title's part
-/// its draws are in, and what each list has put the window's buffer in.
+/// A batch of expanded mesh draws (`crate::mesh_expansion`).
+/// Their compute passes are recorded on two side lists.
+/// Those lists run before the draws.
+/// It also tracks the state of the shared buffer on each list.
 pub(crate) struct MeshWindow {
     at: usize,
     scratch: std::sync::Arc<crate::mesh_expansion::Scratch>,
@@ -646,27 +647,26 @@ pub(crate) struct MeshWindow {
     expand: HostList,
     expand_states: crate::mesh_expansion::States,
     draw_states: crate::mesh_expansion::States,
-    /// Draws in the window.
+    /// The number of draws in the window.
     next: u32,
-    /// What the expansion list was last given (`State::swap_side`).
+    /// The binding caches of the expansion list (see `State::swap_side`).
     side: SideCache,
 }
 
-// SAFETY: D3D12 objects are free-threaded; a window is recorded by the one
-// thread that records its title list, as the list's own host list is.
+// SAFETY: D3D12 objects are free-threaded. Only the thread that records
+// the title list records the window.
 unsafe impl Send for MeshWindow {}
 
-/// A closed window's side lists (arguments, expansion) and their place in
-/// the title list (`crate::list`).
+/// A closed window: its two side lists (arguments, expansion) and where
+/// they go in the title list (`crate::list`).
 pub(crate) struct DoneWindow(pub(crate) usize, pub(crate) [HostList; 2]);
 
-// SAFETY: as for `MeshWindow`: closed lists, handed to the title list's
-// recording thread.
+// SAFETY: same as `MeshWindow`. The lists are closed and only the title
+// list's recording thread takes them.
 unsafe impl Send for DoneWindow {}
 
-/// The binding caches of a host list other than the title list's own
-/// (a window's expansion list): swapped into the state while it records
-/// there.
+/// Binding caches for a side list (the window's expansion list).
+/// They are swapped into the state while we record on that list.
 #[derive(Default)]
 struct SideCache {
     host_pipeline: usize,
@@ -681,9 +681,9 @@ struct SideCache {
 }
 
 impl MeshWindow {
-    /// A window whose side lists go at `at` of the title list `list` is
-    /// in: a buffer of the ring, two fresh lists, the arguments list's
-    /// buffers writable and its allocation counter cleared.
+    /// Opens a window whose side lists go at part `at` of the title list.
+    /// Takes a buffer from the ring and two fresh lists.
+    /// Records the reset of the allocation counter on the arguments list.
     fn open(list: &HostList, at: usize) -> Option<MeshWindow> {
         use crate::mesh_expansion as me;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
@@ -712,8 +712,8 @@ impl MeshWindow {
         })
     }
 
-    /// The window's side lists, closed (they leave the buffers common),
-    /// with their place.
+    /// Closes the side lists and returns them with their place.
+    /// Closing leaves the buffers in the common state.
     fn close(self) -> DoneWindow {
         self.args.close();
         self.expand.close();
@@ -721,7 +721,7 @@ impl MeshWindow {
     }
 }
 
-/// Windows opened and draws put in them, since the frame line.
+/// Windows opened, and draws recorded in them, since the last frame line.
 pub(crate) static MESH_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What one title list has set, and what its host list was last given.
@@ -768,16 +768,15 @@ pub(crate) struct State {
     window: Option<Window>,
     /// The open window of expanded mesh draws (`crate::mesh_expansion`).
     mesh_window: Option<MeshWindow>,
-    /// Where the title list puts the side lists of the next window: the
-    /// place of the part its draws go in (`crate::list`), once the title
-    /// list was cut for one and nothing that could write what the window's
-    /// passes read was recorded since.
+    /// Where the next window's side lists go in the title list.
+    /// Set when the title list is cut for a window (`crate::list`).
+    /// Cleared when something is recorded that could write what the
+    /// window's passes read.
     mesh_at: Option<usize>,
-    /// Windows closed, with their place: their side lists (arguments,
-    /// expansion), closed, for the title list to put before that part.
+    /// Closed windows that `crate::list` has not placed yet.
     mesh_done: Vec<DoneWindow>,
-    /// The buffer of the draws expanded on the list alone, and the states
-    /// this host list put it in.
+    /// The buffer used by draws expanded without a window, and its state
+    /// on this host list.
     mesh_inline: Option<(std::sync::Arc<crate::mesh_expansion::Scratch>, crate::mesh_expansion::States)>,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
@@ -2477,8 +2476,8 @@ impl State {
 
     /// A root SRV or CBV of ours (`param`) at `gpu`.
     fn root_view_at(&mut self, list: &HostList, compute: bool, param: u32, gpu: u64, srv: bool) {
-        // SAFETY: an open list with the pipeline's root signature set; the
-        // address is in live memory.
+        // SAFETY: the list is open and the pipeline's root signature is set.
+        // The address is in live memory.
         unsafe { self.sent.set(list, compute, param, if srv { Arg::Srv } else { Arg::Cbv }, gpu) }
     }
 
@@ -2488,10 +2487,11 @@ impl State {
         unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) }
     }
 
-    /// [`Self::bind`] with the title's state read from its compute side
-    /// (`title_compute`) or its graphics side, apart from the host side the
-    /// pipeline binds to (`compute`): a mesh expansion runs the title's
-    /// mesh draw state as a host compute pass.
+    /// Like [`Self::bind`], but the title side and the host side can differ.
+    /// `title_compute` picks which title state to read (compute or graphics).
+    /// `compute` picks which host side the pipeline binds to.
+    /// The mesh expansion needs this: it runs the title's mesh draw state as
+    /// a host compute pass.
     fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, title_compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -6282,7 +6282,8 @@ impl State {
             && let p = self.quad_pipeline(p)
             && let Some(m) = &p.mesh_draw
         {
-            // Before the expansion pass, which `prepare_for`'s check comes after.
+            // Do this before the expansion pass. The check in `prepare_for`
+            // comes after it.
             if crate::pipeline::is_skipped(self.pipeline as This) {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -6346,14 +6347,14 @@ impl State {
         }
     }
 
-    /// A mesh draw of a pipeline expanded for a host without mesh shaders
-    /// (`crate::mesh_expansion`): of `Ok(groups)`, or `Err(address)` of the
-    /// title's one indirect record. Its passes go into the open window, or
-    /// one opened where the title list was cut for it ([`State::mesh_at`]);
-    /// without such a place they are recorded on the list itself, before
-    /// the draw (a window of one draw on one list). The expansion pass is
-    /// bound with the title's graphics bindings (those of the mesh stage),
-    /// the draw with the pixel stage's. False if nothing was drawn.
+    /// A mesh draw on a host without mesh shaders (`crate::mesh_expansion`).
+    /// `work` is `Ok(groups)` for a direct draw, or `Err(address)` of the
+    /// title's indirect record.
+    /// The passes go into the open window. If none is open, a window opens
+    /// where the title list was cut for it ([`State::mesh_at`]). Without a
+    /// cut, everything is recorded on the title list before the draw.
+    /// The expansion pass uses the mesh stage's bindings, the draw uses the
+    /// pixel stage's. Returns false if nothing was drawn.
     fn draw_expanded(
         &mut self,
         list: &HostList,
@@ -6379,8 +6380,8 @@ impl State {
                 if ran {
                     MESH_WINDOWS[1].fetch_add(1, Ordering::Relaxed);
                 }
-                // Full, or something recorded for this draw could write what
-                // later passes read (`end_mesh_window` took the place).
+                // Close the window when it is full, or when this draw ended
+                // it (`end_mesh_window` cleared `mesh_at`).
                 if w.next >= me::window_draws() || self.mesh_at.is_none() {
                     self.mesh_done.push(w.close());
                     self.mesh_at = None;
@@ -6408,8 +6409,8 @@ impl State {
         ran
     }
 
-    /// Draw `slot` of a window whose arguments are written: bound with the
-    /// pixel stage's bindings, its records at its header.
+    /// Records the draw of `slot`, using the arguments the arguments pass
+    /// wrote. The vertex shader finds its records through the slot's header.
     fn expanded_draw(
         &mut self,
         list: &HostList,
@@ -6425,16 +6426,16 @@ impl State {
         if !self.prepare_for(list, false, true) {
             return false;
         }
-        // `m.srv` is `p`'s root parameter: a quad or sample mask variant
-        // made since `p` was picked may have others.
+        // `m.srv` belongs to `p`. A quad or sample mask variant made after
+        // `p` was picked may use other root parameters.
         if self.host_pipeline != p.pso.as_raw() as usize {
             once!("an expanded mesh draw bound another variant of its pipeline: dropped");
             return false;
         }
         self.root_view_at(list, false, m.srv, me::header(scratch, slot), true);
         me::begin_marker(list, c"mesh-expand-draw");
-        // SAFETY: an open list with the draw bound and the records and
-        // arguments readable.
+        // SAFETY: the list is open, the draw is bound, and the records and
+        // arguments are readable.
         unsafe {
             let l = &list.list;
             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -6447,9 +6448,9 @@ impl State {
         true
     }
 
-    /// The expansion pass of draw `slot` on `on` (a list whose binding
-    /// caches are in the state), its arguments written and its records
-    /// writable.
+    /// Records the expansion pass of `slot` on `on`.
+    /// The state must hold `on`'s binding caches. The arguments must be
+    /// written and the records writable.
     fn expansion_pass(
         &mut self,
         on: &HostList,
@@ -6466,8 +6467,8 @@ impl State {
         }
         self.root_uav_at(on, true, m.uav, me::header(scratch, slot));
         me::begin_marker(on, c"mesh-expand-cs");
-        // SAFETY: an open list with the expansion pass bound; the arguments
-        // keep the records within the buffer.
+        // SAFETY: the list is open and the expansion pass is bound. The
+        // arguments keep the records inside the buffer.
         unsafe {
             on.list
                 .ExecuteIndirect(&dispatch, 1, &scratch.args, me::dispatch_at(slot), None::<&ID3D12Resource>, 0)
@@ -6476,9 +6477,9 @@ impl State {
         true
     }
 
-    /// Draw `w.next` of the window `w`: its arguments pass on the window's
-    /// arguments list, its expansion pass on the expansion list, its draw
-    /// here.
+    /// Adds one draw to window `w`.
+    /// The arguments pass goes on the arguments list, the expansion pass on
+    /// the expansion list, and the draw on the title list.
     fn expand_in_window(
         &mut self,
         list: &HostList,
@@ -6515,8 +6516,8 @@ impl State {
         self.expanded_draw(list, p, m, &scratch, slot)
     }
 
-    /// A draw expanded on the title's list alone, as a window of one draw:
-    /// arguments, a barrier, the expansion, a barrier, the draw.
+    /// Expands one draw on the title list alone (no window).
+    /// Order: arguments pass, barrier, expansion pass, barrier, draw.
     fn expand_inline(
         &mut self,
         list: &HostList,
@@ -6525,7 +6526,7 @@ impl State {
         work: Result<u32, u64>,
     ) -> bool {
         use crate::mesh_expansion as me;
-        /// What tells another host list, or this one after a reset.
+        /// Detects a new host list, or this one after a reset.
         const INLINE_USE: usize = usize::MAX - 0x6d65;
         if list.first_use(INLINE_USE) {
             self.mesh_inline = None;
@@ -6564,7 +6565,7 @@ impl State {
             me::args_pass_for(list, &scratch, Some(0), work, m.group_vertices, m.group_bytes)
         };
         me::end_marker(list);
-        // Our passes bound their own compute pipeline.
+        // The arguments pass bound its own compute pipeline.
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         if !passed {
@@ -6591,9 +6592,9 @@ impl State {
         std::mem::swap(&mut self.builder_unknown, &mut side.builder_unknown);
     }
 
-    /// Whether the next mesh draw would open a window: its pipeline is
-    /// expanded and none is open or placed (`crate::list` cuts the title
-    /// list for it first).
+    /// Whether the next mesh draw would open a window.
+    /// True when its pipeline is expanded and no window is open or placed.
+    /// `crate::list` then cuts the title list first.
     pub(crate) fn wants_mesh_window(&self) -> bool {
         self.mesh_window.is_none()
             && self.mesh_at.is_none()
@@ -6601,14 +6602,14 @@ impl State {
             && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.mesh_draw.is_some())
     }
 
-    /// The title list was cut for a window: its side lists go at `at`.
+    /// The title list was cut for a window. Its side lists go at `at`.
     pub(crate) fn place_mesh_window(&mut self, at: usize) {
         self.mesh_at = Some(at);
     }
 
-    /// Something that could write what a window's passes read was
-    /// recorded, or the list ends: the open window closes, and the next
-    /// one needs a cut of its own.
+    /// Closes the open window.
+    /// Called when something may write what the window's passes read, or
+    /// when the list ends. The next window needs a new cut.
     pub(crate) fn end_mesh_window(&mut self) {
         self.mesh_at = None;
         if let Some(w) = self.mesh_window.take() {
@@ -6616,7 +6617,7 @@ impl State {
         }
     }
 
-    /// The windows closed since the last call, with their places.
+    /// Returns the windows closed since the last call.
     pub(crate) fn take_mesh_done(&mut self) -> Vec<DoneWindow> {
         std::mem::take(&mut self.mesh_done)
     }

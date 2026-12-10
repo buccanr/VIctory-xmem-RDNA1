@@ -1465,10 +1465,10 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
-    /// `VICTORY_EXPANSION_DIR=<dir>`: translates every `*.mesh.cdxil` there
-    /// (as `VICTORY_SHADER_SAVE` writes them) to its mesh expansion, writing
-    /// `<stem>.expand-cs.dxil` and `<stem>.expand-vs.dxil` beside it, and
-    /// prints the counts and the reasons of those refused.
+    /// `VICTORY_EXPANSION_DIR=<dir>`: translates every `*.mesh.cdxil` in
+    /// `<dir>` (as `VICTORY_SHADER_SAVE` writes them) to its mesh expansion.
+    /// Writes `<stem>.expand-cs.dxil` and `<stem>.expand-vs.dxil` next to it.
+    /// Prints the counts, and why each refused program was refused.
     #[test]
     #[ignore]
     fn mesh_expansion_of_saved_programs() {
