@@ -259,9 +259,119 @@ pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
 /// call ([`crate::host::HostList::title_call`]).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    // Whatever it records may write what an open window's passes read.
+    settle_windows(this, true);
     let list = host_list_held(this)?;
     list.title_call();
     Some(list)
+}
+
+/// As [`with_state`], for a call that cannot write what a window of
+/// expanded mesh draws reads (a draw, a mesh draw, targets, viewports and
+/// the like: what a draw that stores does ends the window in the draw
+/// state): the open window stays open.
+#[cfg(windows)]
+fn with_state_keep(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    let list = host_list_held(this);
+    if let Some(l) = list {
+        l.title_call();
+    }
+    with_state_on(list, this, f);
+    settle_windows(this, false);
+}
+
+/// A host list for a window's passes (`crate::draw::MeshWindow`).
+#[cfg(windows)]
+pub(crate) fn side_list() -> Option<crate::host::HostList> {
+    fresh_list(0)
+}
+
+/// Puts the side lists of the windows of expanded mesh draws that closed
+/// before the parts their draws are in (`end_open`: the open one closes
+/// first). Waits recorded before the part that is still being recorded
+/// stand before its window's lists.
+#[cfg(windows)]
+fn settle_windows(this: This, end_open: bool) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let done = {
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        if end_open {
+            state.end_mesh_window();
+        }
+        state.take_mesh_done()
+    };
+    let mut shift = 0;
+    for crate::draw::DoneWindow(at, [args, expand]) in done {
+        let at = (at + shift).min(list.earlier.len());
+        let waits = if at == list.earlier.len() {
+            std::mem::take(&mut list.gate)
+        } else {
+            Vec::new()
+        };
+        list.earlier.insert(at, Part { waits, host: args });
+        list.earlier.insert(at + 1, Part { waits: Vec::new(), host: expand });
+        shift += 2;
+    }
+}
+
+/// Before a mesh draw that opens a window of expanded mesh draws: the
+/// title list is cut there (unless nothing was recorded on its host list
+/// yet), so that the window's side lists can go between what came before
+/// and the part its draws are in.
+#[cfg(windows)]
+fn prepare_mesh_window(this: This) {
+    if this.is_null() {
+        return;
+    }
+    {
+        // SAFETY: as in `settle_windows`.
+        let list = unsafe { &*this.cast::<List>() };
+        if !list
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wants_mesh_window()
+        {
+            return;
+        }
+    }
+    settle_windows(this, false);
+    // SAFETY: as in `settle_windows`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if !current.untouched() {
+        let Some(fresh) = fresh_list(list.kind) else {
+            return;
+        };
+        let open = crate::query::hand_over(current);
+        current.close();
+        if let Some(done) = list.host.replace(fresh) {
+            let waits = std::mem::take(&mut list.gate);
+            list.earlier.push(Part { waits, host: done });
+        }
+        if let Some(host) = list.host.as_ref() {
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replay(host);
+            crate::query::take_over(host, open);
+        }
+    }
+    let at = list.earlier.len();
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place_mesh_window(at);
 }
 
 /// As [`host_list`], not counted as a title call: for an indirect
@@ -485,6 +595,7 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    settle_windows(this, true);
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -860,6 +971,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
+        // Windows closed and not placed yet go with the recording too.
+        settle_windows(this, true);
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -2195,7 +2308,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_binding, with_state};
+    use super::{This, prepare_mesh_window, with_binding, with_state_keep as with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2367,6 +2480,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
+        prepare_mesh_window(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2385,6 +2499,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
+        prepare_mesh_window(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2557,10 +2672,17 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
+        const MESH: u32 = 10;
+        match kind {
+            MESH => prepare_mesh_window(this),
+            DISPATCH => settle_windows(this, true),
+            _ => {}
+        }
         with_state_on(host_list_held(this), this, |list, s| {
             list.mark_indirect();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
+        settle_windows(this, false);
     } else {
         if let Some(list) = host_list_held(this) {
             crate::query::drawn(list, false);

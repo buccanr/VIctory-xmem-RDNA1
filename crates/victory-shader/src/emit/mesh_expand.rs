@@ -92,9 +92,25 @@ impl Layout {
         })
     }
 
-    pub(super) fn group_base(self, s: &mut Shader, group: V) -> V {
+    /// Where `group`'s record starts, in bytes from the root view: the
+    /// draw's first word there holds where its records start (written by
+    /// the host's arguments pass, `victory-gpu`'s `mesh_expansion`), so a
+    /// run of draws can share one buffer without the host knowing on the
+    /// processor how many groups each one asks for. `uav`: the compute
+    /// pass's view (a UAV), else the vertex shader's (an SRV).
+    pub(super) fn group_base(self, s: &mut Shader, group: V, uav: bool) -> V {
+        let b = s.entry;
+        let handle = if uav {
+            s.root_uav_handle(SLOT_MESH_DATA)
+        } else {
+            s.root_srv_handle(SLOT_MESH_DATA)
+        };
+        let zero = s.m.i32(0);
+        let first = load_from(s, b, handle, zero, 1);
+        let first = word(s, b, first, 0);
         let stride = s.m.i32(self.bytes_per_group);
-        s.m.bin(s.entry, Bin::Mul, group, stride)
+        let step = s.m.bin(b, Bin::Mul, group, stride);
+        s.m.bin(b, Bin::Add, first, step)
     }
 
     pub(super) fn primitive_at(self, s: &mut Shader, block: usize, base: V, primitive: V) -> V {
@@ -161,6 +177,10 @@ pub(super) fn write_words(s: &mut Shader, block: usize, at: V, values: &[V]) {
 
 fn load(s: &mut Shader, block: usize, at: V, mask: u8) -> V {
     let input = s.root_srv_handle(SLOT_MESH_DATA);
+    load_from(s, block, input, at, mask)
+}
+
+fn load_from(s: &mut Shader, block: usize, input: V, at: V, mask: u8) -> V {
     let undef = s.m.undef(s.t.i32);
     let (mask, alignment) = (s.m.i8(mask), s.m.i32(4));
     s.op(
@@ -215,7 +235,7 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, passed: bo
         s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args)
     };
     let (vertex, group) = (id(0), id(1));
-    let base = layout.group_base(&mut s, group);
+    let base = layout.group_base(&mut s, group, false);
     let three = s.m.i32(3);
     let primitive = s.m.bin(b, Bin::UDiv, vertex, three);
     let corner = s.m.bin(b, Bin::URem, vertex, three);
