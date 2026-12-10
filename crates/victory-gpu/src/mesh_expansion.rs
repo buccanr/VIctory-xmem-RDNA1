@@ -8,7 +8,7 @@
 //!
 //! Expanded draws are batched in windows. A window is a run of expanded
 //! draws on one title list, with nothing in between that could write what
-//! they read. It holds at most `VICTORY_MESH_WINDOW` draws (default 128).
+//! they read. It holds at most `VICTORY_MESH_WINDOW` draws (default 64).
 //!
 //! A window uses one buffer of a small ring (`VICTORY_MESH_EXPANSION_MB`,
 //! default 128 MiB split over two). It is recorded on three host lists,
@@ -66,14 +66,16 @@ unsafe impl Send for Scratch {}
 unsafe impl Sync for Scratch {}
 
 /// The maximum number of draws in a window (`VICTORY_MESH_WINDOW`,
-/// default 128).
+/// default 64). At 128, the heaviest open-world frames (about 40,000 groups)
+/// sometimes filled a window's half of the buffer, and a few draws were
+/// emptied. At 64, none were, with the same FPS (RX 5700, 2026-12-10).
 pub(crate) fn window_draws() -> u32 {
     static DRAWS: OnceLock<u32> = OnceLock::new();
     *DRAWS.get_or_init(|| {
         std::env::var("VICTORY_MESH_WINDOW")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(128)
+            .unwrap_or(64)
             .clamp(1, 1024)
     })
 }
