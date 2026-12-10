@@ -69,7 +69,8 @@ Measured on an RX 5700 (8 GB) with a Ryzen 7 3700X, this branch, 2026-12-09:
   base (2026-12-07) the big open-world flashback played too.
 - Since 2026-12-10, expanded mesh draws are batched (`VICTORY_MESH_WINDOW`, on by
   default). Measured the same way: the crowded hall 20.4 FPS (GPU 49 ms, was about
-  9.5 FPS / 105 ms), the cell 21.2 FPS, the corridor 30.3 FPS; lowest about 17 FPS.
+  9.5 FPS / 105 ms), the cell 21.2 FPS, the corridor 30.3 FPS. The open-world
+  flashback (robbery, rooftop chase) 17.2 FPS median, 14.7 lowest (was about 5).
   If something draws wrong, try `VICTORY_MESH_WINDOW=1` in `run.conf` (no batching)
   and tell us whether it goes away.
 - Before batching (2026-12-09): prison interiors 7-24 FPS, about 10 FPS in a typical
