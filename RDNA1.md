@@ -37,22 +37,26 @@ before the first start:
 
 ```sh
 CONSOLE=series-s
-VICTORY_BVH_BUILDER=0
 VICTORY_MESH_EXPANSION=1
 VICTORY_PASSED_BARY=1
 VICTORY_BARY_FLAT=1
-VICTORY_SKIP_PIPELINES=f22a76fcb967ee59
 ```
 
 - `CONSOLE=series-s`: 8 GB cards are tight on video memory; the Series S profile
   uses less.
-- `VICTORY_BVH_BUILDER=0`: no ray tracing (RDNA 1 has none).
-- `VICTORY_SKIP_PIPELINES`: `f22a76fcb967ee59` is a global-illumination probe
-  pass that draws dark slabs over the Series S scene.
-  Earlier versions of this page also skipped `24abbd85477b8da6`, a screen-tile
-  pass that hung an RX 5700 on an older build. It draws the water, so skipping it
-  leaves the sea see-through with black blocks at the horizon. It no longer hangs
-  on this branch, so remove it from your `run.conf` if you added it.
+- Ray tracing stays on (`VICTORY_BVH_BUILDER=1`, the default). RDNA 1 has no
+  ray tracing hardware, but xmem's ray tracing does not need it: the title's own
+  builder makes its structures and the translated shaders walk them. Without it
+  the lighting is wrong: speckle and dark patches indoors, characters too dark.
+  For more frame rate and worse lighting, add `VICTORY_BVH_BUILDER=0`.
+- Earlier versions of this page turned ray tracing off and skipped
+  `f22a76fcb967ee59`, a global-illumination probe pass. Its dark slabs over the
+  scene came from the missing structures. With ray tracing on it draws correctly,
+  so remove both lines from your `run.conf` if you added them.
+- Earlier versions also skipped `24abbd85477b8da6`, a screen-tile pass that hung
+  an RX 5700 on an older build. It draws the water, so skipping it leaves the sea
+  see-through with black blocks at the horizon. It no longer hangs on this
+  branch, so remove it from your `run.conf` if you added it.
 
 Play with Xmemlauncher's Play button, or in a terminal from the checkout:
 
@@ -76,6 +80,11 @@ Measured on an RX 5700 (8 GB) with a Ryzen 7 3700X, this branch, 2026-12-09:
   flashback (robbery, rooftop chase) 17.2 FPS median, 14.7 lowest (was about 5).
   If something draws wrong, try `VICTORY_MESH_WINDOW=1` in `run.conf` (no batching)
   and tell us whether it goes away.
+- With ray tracing on (2026-12-11, open world, a house then a 20 min drive):
+  12-18 FPS, 13 FPS median, 10.8 FPS for the slowest tenth (GPU busy ~100%).
+  The figures above are with ray tracing off; with it off the same open-world
+  spots ran about 18-26 FPS. Video memory stays just over 8 GB (8.4 GB after
+  22 min). No GPU reset and no error in the log.
 - Before batching (2026-12-09): prison interiors 7-24 FPS, about 10 FPS in a typical
   scene (GPU busy ~100%, video memory ~90% used). Open world about 5 FPS (2026-12-07).
 - Faces, characters, glass and lighting draw correctly.
