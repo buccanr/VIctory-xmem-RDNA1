@@ -41,15 +41,18 @@ VICTORY_BVH_BUILDER=0
 VICTORY_MESH_EXPANSION=1
 VICTORY_PASSED_BARY=1
 VICTORY_BARY_FLAT=1
-VICTORY_SKIP_PIPELINES=24abbd85477b8da6,f22a76fcb967ee59
+VICTORY_SKIP_PIPELINES=f22a76fcb967ee59
 ```
 
 - `CONSOLE=series-s`: 8 GB cards are tight on video memory; the Series S profile
   uses less.
 - `VICTORY_BVH_BUILDER=0`: no ray tracing (RDNA 1 has none).
-- `VICTORY_SKIP_PIPELINES`: `24abbd85477b8da6` is a screen-tile pass that hangs an
-  RX 5700 when the intro switches to gameplay; `f22a76fcb967ee59` is a
-  global-illumination probe pass that draws dark slabs over the Series S scene.
+- `VICTORY_SKIP_PIPELINES`: `f22a76fcb967ee59` is a global-illumination probe
+  pass that draws dark slabs over the Series S scene.
+  Earlier versions of this page also skipped `24abbd85477b8da6`, a screen-tile
+  pass that hung an RX 5700 on an older build. It draws the water, so skipping it
+  leaves the sea see-through with black blocks at the horizon. It no longer hangs
+  on this branch, so remove it from your `run.conf` if you added it.
 
 Play with Xmemlauncher's Play button, or in a terminal from the checkout:
 
